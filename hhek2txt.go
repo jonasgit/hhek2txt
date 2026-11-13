@@ -312,6 +312,14 @@ func run() int {
 		return 1
 	}
 
+	// The database is read through COM/ADO and the Jet OLEDB provider,
+	// which only exist on Windows; go-ole's non-Windows stubs fail with an
+	// empty error message, so say what is wrong up front.
+	if runtime.GOOS != "windows" {
+		fmt.Fprintln(os.Stderr, "hhek2txt requires Windows: it reads the database through COM/ADO and the Microsoft.Jet.OLEDB.4.0 provider (build with GOOS=windows GOARCH=386)")
+		return 2
+	}
+
 	filename := *optinPtr
 	if !fileExists(filename) {
 		fmt.Fprintln(os.Stderr, filename+": file does not exist (or is a directory)")
