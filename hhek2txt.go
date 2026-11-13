@@ -4,225 +4,232 @@
 // Hogia Hemekonomi (mid 1990's) to text. Probably only useful for
 // debugging of wHHEK or possibly archiving.
 
-// System Requirements: Windows 10 (any)
+// System Requirements: Windows 10 or later (required by Go 1.26)
 
-// Prepare: install gnu emacs: emacs-26.3-x64_64 (optional)
-// Prepare: TDM-GCC from https://jmeubank.github.io/tdm-gcc/
-//https://github.com/jmeubank/tdm-gcc/releases/download/v9.2.0-tdm-1/tdm-gcc-9.2.0.exe
-
-// Prepare: install git: Git-2.23.0-64-bit
-// Prepare: install golang 32-bits (can't access access/jet driver using 64-bits)
-//   go1.16.3.windows-386.msi
-// Prepare: go get github.com/mattn/go-adodb
-// Build: go build hhek2txt.go
+// Prepare: install git
+// Prepare: install Go (see go.mod for the required version)
+// Build: must be built as a 32-bit binary (the Access/Jet driver is
+//   not available to 64-bit processes):
+//   set GOARCH=386
+//   go build
 // Run: ./hhek2txt.exe -help
 // Run: ./hhek2txt.exe -optin=hemekonomi.mdb
-// System requirements for hhek2txt.exe is Windows XP or later
 
 package main
 
 import (
-	"encoding/hex"
-	"fmt"
-	"flag"
-	"log"
-	"os"
-	"strings"
-	"golang.org/x/text/encoding/charmap"
-	"reflect"
 	"database/sql"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"time"
+
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/go-ole/go-ole"
 	_ "github.com/go-ole/go-ole/oleutil"
 	_ "github.com/mattn/go-adodb"
 )
 
+// toUtf8 decodes a Windows-1252 byte string. If decoding fails the raw
+// bytes are returned as-is (the hex dump printed alongside still shows
+// the exact content).
 func toUtf8(in_buf []byte) string {
-	var buf []byte
-	
-	buf, _ = charmap.Windows1252.NewDecoder().Bytes(in_buf)
-
-	// Escape chars for SQL
-	stringVal := string(buf)
-	stringVal2 := strings.ReplaceAll(stringVal, "'", "''");
-	stringVal3 := strings.ReplaceAll(stringVal2, "\"", "\"\"");
-	return stringVal3
+	buf, err := charmap.Windows1252.NewDecoder().Bytes(in_buf)
+	if err != nil {
+		return string(in_buf)
+	}
+	return string(buf)
 }
 
 // fileExists checks if a file exists and is not a directory before we
 // try using it to prevent further errors.
 func fileExists(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return false
 	}
 	return !info.IsDir()
 }
 
-func GetTables(db *sql.DB) ([]string , map[string][]string) {
+// quoteConnValue quotes a value for use in an OLE DB connection string,
+// so that characters such as ';' in a file path do not break it.
+func quoteConnValue(value string) string {
+	if !strings.ContainsAny(value, ";'\"=") && strings.TrimSpace(value) == value {
+		return value
+	}
+	if !strings.Contains(value, "\"") {
+		return "\"" + value + "\""
+	}
+	// Contains a double quote: use single quotes, doubling any single quotes.
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func GetTables(db *sql.DB) ([]string, map[string][]string) {
 	fmt.Println("Get Tables.")
 
 	tables := []string{"DtbVer", "Personer", "BetalKonton", "Betalningar", "Överföringar", "Konton", "LÅN", "Platser", "Budget", "Transaktioner"}
-	cols := map[string][]string {
-		        "DtbVer": {"VerNum", "Benämning", "Losenord" },
-			"Personer": {"Namn", "Född", "Kön", "Löpnr" },
-			"BetalKonton": {"Konto", "Kontonummer", "Kundnummer", "Sigillnummer", "Löpnr" },
-			"Betalningar": {"FrånKonto", "TillPlats", "Typ", "Datum", "Vad", "Vem", "Belopp", "Text", "Löpnr", "Ranta", "FastAmort", "RorligAmort", "OvrUtg", "LanLopnr", "Grey" },
-			"Överföringar": {"FrånKonto", "TillKonto", "Belopp", "Datum", "HurOfta", "Vad", "Vem", "Löpnr", "Kontrollnr", "TillDatum", "Rakning" },
-			"Konton": {"KontoNummer", "Benämning", "Saldo", "StartSaldo", "StartManad", "Löpnr", "SaldoArsskifte", "ArsskifteManad" },
-			"LÅN": {"Langivare", "EgenBeskrivn", "LanNummer", "TotLanebelopp", "StartDatum", "RegDatum", "RantJustDatum", "SlutBetDatum", "AktLaneskuld", "RorligDel", "FastDel", "FastRanta", "RorligRanta", "HurOfta", "Ranta", "FastAmort", "RorligAmort", "OvrUtg", "Löpnr", "Rakning", "Vem", "FrånKonto", "Grey", "Anteckningar", "BudgetRanta", "BudgetAmort", "BudgetOvriga" },
-			"Platser": {"Namn", "Gironummer", "Typ", "RefKonto", "Löpnr" },
-			"Budget": {"Typ", "Inkomst", "HurOfta", "StartMånad", "Jan", "Feb", "Mar", "Apr", "Maj", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dec", "Kontrollnr", "Löpnr" },
-			"Transaktioner": {"FrånKonto", "TillKonto", "Typ", "Datum", "Vad", "Vem", "Belopp", "Löpnr", "Saldo", "Fastöverföring", "Text" }}
+	cols := map[string][]string{
+		"DtbVer":        {"VerNum", "Benämning", "Losenord"},
+		"Personer":      {"Namn", "Född", "Kön", "Löpnr"},
+		"BetalKonton":   {"Konto", "Kontonummer", "Kundnummer", "Sigillnummer", "Löpnr"},
+		"Betalningar":   {"FrånKonto", "TillPlats", "Typ", "Datum", "Vad", "Vem", "Belopp", "Text", "Löpnr", "Ranta", "FastAmort", "RorligAmort", "OvrUtg", "LanLopnr", "Grey"},
+		"Överföringar":  {"FrånKonto", "TillKonto", "Belopp", "Datum", "HurOfta", "Vad", "Vem", "Löpnr", "Kontrollnr", "TillDatum", "Rakning"},
+		"Konton":        {"KontoNummer", "Benämning", "Saldo", "StartSaldo", "StartManad", "Löpnr", "SaldoArsskifte", "ArsskifteManad"},
+		"LÅN":           {"Langivare", "EgenBeskrivn", "LanNummer", "TotLanebelopp", "StartDatum", "RegDatum", "RantJustDatum", "SlutBetDatum", "AktLaneskuld", "RorligDel", "FastDel", "FastRanta", "RorligRanta", "HurOfta", "Ranta", "FastAmort", "RorligAmort", "OvrUtg", "Löpnr", "Rakning", "Vem", "FrånKonto", "Grey", "Anteckningar", "BudgetRanta", "BudgetAmort", "BudgetOvriga"},
+		"Platser":       {"Namn", "Gironummer", "Typ", "RefKonto", "Löpnr"},
+		"Budget":        {"Typ", "Inkomst", "HurOfta", "StartMånad", "Jan", "Feb", "Mar", "Apr", "Maj", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dec", "Kontrollnr", "Löpnr"},
+		"Transaktioner": {"FrånKonto", "TillKonto", "Typ", "Datum", "Vad", "Vem", "Belopp", "Löpnr", "Saldo", "Fastöverföring", "Text"}}
 
-	return tables,cols
+	return tables, cols
 }
 
-func DumpTable(db *sql.DB, tablename string, col_names []string) {
+func printValue(key string, val interface{}) {
+	switch v := val.(type) {
+	case nil:
+		fmt.Println("Key:", key, "Value : NULL")
+	case float64:
+		fmt.Println("Key:", key, "Value f64:", v)
+	case []byte:
+		fmt.Println("Key:", key, "Value uint8string: '"+toUtf8(v)+"' "+hex.Dump(v))
+	case int64:
+		fmt.Println("Key:", key, "Value int64:", v)
+	case int32:
+		fmt.Println("Key:", key, "Value int32:", v)
+	case int8:
+		fmt.Println("Key:", key, "Value int8:", v)
+	case uint8:
+		fmt.Println("Key:", key, "Value uint8:", v)
+	case uint16:
+		fmt.Println("Key:", key, "Value uint16:", v)
+	case uint32:
+		fmt.Println("Key:", key, "Value uint32:", v)
+	case uint64:
+		fmt.Println("Key:", key, "Value uint64:", v)
+	case bool:
+		fmt.Println("Key:", key, "Value BOOL:", v)
+	case time.Time:
+		fmt.Println("Key:", key, "Value Date:", v.Format("2006-01-02 15:04:05"))
+	case string:
+		fmt.Println("Key:", key, "Value String: '"+v+"' "+hex.Dump([]byte(v)))
+	default:
+		fmt.Println("Key:", key, "Value Unhandled Type:", reflect.TypeOf(val), "Value:", fmt.Sprintf("%v", val))
+	}
+}
+
+func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 	fmt.Println("Dump Table:", tablename)
 
-	nummerTabeller := map[string]bool {
-         		"Personer": true,
-			"BetalKonton": true,
-			"Betalningar": true,
-			"Överföringar": true,
-			"Konton": true,
-			"LÅN": true,
-			"Platser": true,
-			"Budget": true,
-			"Transaktioner": true}
+	nummerTabeller := map[string]bool{
+		"Personer":      true,
+		"BetalKonton":   true,
+		"Betalningar":   true,
+		"Överföringar":  true,
+		"Konton":        true,
+		"LÅN":           true,
+		"Platser":       true,
+		"Budget":        true,
+		"Transaktioner": true}
 
-	sqlStmt:="SELECT "
-	for pos, value := range col_names {
-		if pos == 0 {
-			sqlStmt+=value
-		} else {
-			sqlStmt+=","+value
-		}
-	}
-	sqlStmt+=" FROM  "
-	sqlStmt+=tablename
-
+	sqlStmt := "SELECT " + strings.Join(col_names, ",") + " FROM " + tablename
 	if nummerTabeller[tablename] {
-		sqlStmt+=" ORDER BY Löpnr"
+		sqlStmt += " ORDER BY Löpnr"
 	}
 	fmt.Println("EXEC: ", sqlStmt)
 
 	res, err := db.Query(sqlStmt)
 	if err != nil {
-		log.Fatal(err)
-		os.Exit(2)
+		return fmt.Errorf("query %s: %w", tablename, err)
 	}
 	defer res.Close()
 
-	var myMap = make(map[string]interface{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	colNames, err := res.Columns()
-	if err != nil {
-		log.Fatal(err)
-	}
-	cols := make([]interface{}, len(colNames))
-	colPtrs := make([]interface{}, len(colNames))
-	for i := 0; i < len(colNames); i++ {
-		colPtrs[i] = &cols[i]
-	}
-
 	columns, err := res.ColumnTypes()
 	if err != nil {
-		log.Fatal(err)
-		os.Exit(2)
+		return fmt.Errorf("column types %s: %w", tablename, err)
+	}
+	if len(columns) != len(col_names) {
+		return fmt.Errorf("table %s: expected %d columns, driver returned %d", tablename, len(col_names), len(columns))
 	}
 	for _, value := range columns {
 		decprecision, decscale, decok := value.DecimalSize()
 		length, lenok := value.Length()
 		nullable, nullok := value.Nullable()
-		
+
 		fmt.Println("COLNAME: ", value.Name(),
-			"DBTYP: ", value.DatabaseTypeName() ,
+			"DBTYP: ", value.DatabaseTypeName(),
 			"DEC(precision, scale, ok): ", decprecision, decscale, decok,
 			"LEN(len, ok): ", length, lenok,
-			"NULLABLE: ", nullable, nullok, 
+			"NULLABLE: ", nullable, nullok,
 			"ScanType: ", value.ScanType().Name())
 	}
 
+	cols := make([]interface{}, len(columns))
+	colPtrs := make([]interface{}, len(columns))
+	for i := range cols {
+		colPtrs[i] = &cols[i]
+	}
+
 	for res.Next() {
-		err = res.Scan(colPtrs...)
-		if err != nil {
-			log.Fatal(err)
+		if err := res.Scan(colPtrs...); err != nil {
+			return fmt.Errorf("scan %s: %w", tablename, err)
 		}
-		for i, col := range cols {
-			myMap[colNames[i]] = col
-		}
-
-		//for key, val := range myMap {
-		for _, key := range col_names {
-			val := myMap[key]
-			if val == nil {
-				fmt.Println("Key:", key, "Value : NULL")
-			} else {
-				if str, ok := val.(float64); ok {
-					fmt.Println("Key:", key, "Value f64:", str)
-				} else if str, ok := val.([]uint8); ok {
-					fmt.Println("Key:", key, "Value uint8string: '"+toUtf8(str)+"' "+hex.Dump(str))
-				} else if str, ok := val.(int32); ok {
-					fmt.Println("Key:", key, "Value int32:", str)
-				} else if str, ok := val.(int64); ok {
-					fmt.Println("Key:", key, "Value int64:", str)
-				} else if str, ok := val.(bool); ok {
-					fmt.Println("Key:", key, "Value BOOL:", str)
-				} else if str, ok := val.(string); ok {
-					fmt.Println("Key:", key, "Value String: '"+str+"' "+hex.Dump([]byte(str)))
-				} else {
-					fmt.Println("Key:", key, "Value Unhandled Type:", reflect.TypeOf(val))
-				}
-			}
-
+		// Columns come back in SELECT order, so index directly rather
+		// than looking up by the driver-reported name.
+		for i, key := range col_names {
+			printValue(key, cols[i])
 		}
 		fmt.Println(" ")
 	}
+	if err := res.Err(); err != nil {
+		return fmt.Errorf("reading rows of %s: %w", tablename, err)
+	}
+	return nil
 }
 
-func main() {
+func run() int {
 	optinPtr := flag.String("optin", "", "Hogia Hemekonomi database filename (*.mdb)")
-	
+
 	flag.Parse()
-	
+
 	if *optinPtr == "" {
 		flag.Usage()
-		os.Exit(1)
+		return 1
 	}
-	
-	filename := *optinPtr;
+
+	filename := *optinPtr
 	if !fileExists(filename) {
-		fmt.Println(*optinPtr, " file does not exist (or is a directory)")
+		fmt.Println(filename, " file does not exist (or is a directory)")
 		flag.Usage()
-		os.Exit(1)
+		return 1
 	}
 
 	ole.CoInitialize(0)
 	defer ole.CoUninitialize()
-	
-	var err error
-	var db *sql.DB
-	
+
 	provider := "Microsoft.Jet.OLEDB.4.0"
-	db, err = sql.Open("adodb", "Provider="+provider+";Data Source="+filename+";")
+	db, err := sql.Open("adodb", "Provider="+provider+";Data Source="+quoteConnValue(filename)+";")
 	if err != nil {
-		fmt.Println("open", err)
-		return
+		fmt.Fprintln(os.Stderr, "open", err)
+		return 2
 	}
 	defer db.Close()
-	
+
 	// GET TABLES
 	tables, cols := GetTables(db)
-	
+
 	// DUMP TABLE
 	for _, value := range tables {
-		//fmt.Println(value)
-		DumpTable(db, value, cols[value])
+		if err := DumpTable(db, value, cols[value]); err != nil {
+			fmt.Fprintln(os.Stderr, "ERROR:", err)
+			return 2
+		}
 	}
-	
-	db.Close()
+	return 0
+}
+
+func main() {
+	os.Exit(run())
 }
