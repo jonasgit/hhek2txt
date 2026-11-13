@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -68,6 +69,12 @@ func quoteConnValue(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
+// quoteIdent brackets a Jet SQL identifier so reserved words (e.g. Text)
+// and names with non-ASCII letters (e.g. LÅN) are always accepted.
+func quoteIdent(name string) string {
+	return "[" + strings.ReplaceAll(name, "]", "]]") + "]"
+}
+
 func GetTables(db *sql.DB) ([]string, map[string][]string) {
 	fmt.Println("Get Tables.")
 
@@ -87,14 +94,21 @@ func GetTables(db *sql.DB) ([]string, map[string][]string) {
 	return tables, cols
 }
 
-func printValue(key string, val interface{}) {
+// printValue prints one column value. dbType is the driver's ADO type name
+// (e.g. ADCURRENCY), used to tell apart types that scan to the same Go type.
+func printValue(key string, dbType string, val interface{}) {
 	switch v := val.(type) {
 	case nil:
 		fmt.Println("Key:", key, "Value : NULL")
 	case float64:
-		fmt.Println("Key:", key, "Value f64:", v)
+		if dbType == "ADCURRENCY" {
+			fmt.Println("Key:", key, "Value currency:", v)
+		} else {
+			fmt.Println("Key:", key, "Value f64:", v)
+		}
 	case []byte:
-		fmt.Println("Key:", key, "Value uint8string: '"+toUtf8(v)+"' "+hex.Dump(v))
+		// hex.Dump output already ends with a newline.
+		fmt.Print("Key: ", key, " Value uint8string: '"+toUtf8(v)+"' "+hex.Dump(v))
 	case int64:
 		fmt.Println("Key:", key, "Value int64:", v)
 	case int32:
@@ -114,7 +128,7 @@ func printValue(key string, val interface{}) {
 	case time.Time:
 		fmt.Println("Key:", key, "Value Date:", v.Format("2006-01-02 15:04:05"))
 	case string:
-		fmt.Println("Key:", key, "Value String: '"+v+"' "+hex.Dump([]byte(v)))
+		fmt.Print("Key: ", key, " Value String: '"+v+"' "+hex.Dump([]byte(v)))
 	default:
 		fmt.Println("Key:", key, "Value Unhandled Type:", reflect.TypeOf(val), "Value:", fmt.Sprintf("%v", val))
 	}
@@ -134,9 +148,13 @@ func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 		"Budget":        true,
 		"Transaktioner": true}
 
-	sqlStmt := "SELECT " + strings.Join(col_names, ",") + " FROM " + tablename
+	quoted := make([]string, len(col_names))
+	for i, name := range col_names {
+		quoted[i] = quoteIdent(name)
+	}
+	sqlStmt := "SELECT " + strings.Join(quoted, ",") + " FROM " + quoteIdent(tablename)
 	if nummerTabeller[tablename] {
-		sqlStmt += " ORDER BY Löpnr"
+		sqlStmt += " ORDER BY " + quoteIdent("Löpnr")
 	}
 	fmt.Println("EXEC: ", sqlStmt)
 
@@ -153,17 +171,23 @@ func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 	if len(columns) != len(col_names) {
 		return fmt.Errorf("table %s: expected %d columns, driver returned %d", tablename, len(col_names), len(columns))
 	}
-	for _, value := range columns {
+	dbTypes := make([]string, len(columns))
+	for i, value := range columns {
+		dbTypes[i] = value.DatabaseTypeName()
+		scanType := "<nil>"
+		if st := value.ScanType(); st != nil {
+			scanType = st.String()
+		}
 		decprecision, decscale, decok := value.DecimalSize()
 		length, lenok := value.Length()
 		nullable, nullok := value.Nullable()
 
 		fmt.Println("COLNAME: ", value.Name(),
-			"DBTYP: ", value.DatabaseTypeName(),
+			"DBTYP: ", dbTypes[i],
 			"DEC(precision, scale, ok): ", decprecision, decscale, decok,
 			"LEN(len, ok): ", length, lenok,
 			"NULLABLE: ", nullable, nullok,
-			"ScanType: ", value.ScanType().Name())
+			"ScanType: ", scanType)
 	}
 
 	cols := make([]interface{}, len(columns))
@@ -179,7 +203,7 @@ func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 		// Columns come back in SELECT order, so index directly rather
 		// than looking up by the driver-reported name.
 		for i, key := range col_names {
-			printValue(key, cols[i])
+			printValue(key, dbTypes[i], cols[i])
 		}
 		fmt.Println(" ")
 	}
@@ -206,7 +230,19 @@ func run() int {
 		return 1
 	}
 
-	ole.CoInitialize(0)
+	// COM apartments are per OS thread; keep this goroutine (and so every
+	// COM call made through the driver) on the thread that initialized it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := ole.CoInitialize(0); err != nil {
+		// S_FALSE (already initialized) is reported as an error by go-ole
+		// but is harmless; anything else means COM is unusable.
+		if oleErr, ok := err.(*ole.OleError); !ok || oleErr.Code() != 1 {
+			fmt.Fprintln(os.Stderr, "CoInitialize:", err)
+			return 2
+		}
+	}
 	defer ole.CoUninitialize()
 
 	provider := "Microsoft.Jet.OLEDB.4.0"
@@ -216,18 +252,29 @@ func run() int {
 		return 2
 	}
 	defer db.Close()
+	// A single connection keeps all COM work on this goroutine's thread.
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		fmt.Fprintln(os.Stderr, "open", filename+":", err)
+		return 2
+	}
 
 	// GET TABLES
 	tables, cols := GetTables(db)
 
 	// DUMP TABLE
+	// Keep going after a failed table (e.g. a table or column missing in
+	// another Hemekonomi version) so the rest of the database is still
+	// dumped; report failure in the exit code.
+	exitCode := 0
 	for _, value := range tables {
 		if err := DumpTable(db, value, cols[value]); err != nil {
 			fmt.Fprintln(os.Stderr, "ERROR:", err)
-			return 2
+			exitCode = 2
 		}
 	}
-	return 0
+	return exitCode
 }
 
 func main() {
