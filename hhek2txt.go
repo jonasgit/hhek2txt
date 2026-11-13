@@ -22,9 +22,11 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,16 +103,29 @@ func printValue(key string, dbType string, val interface{}) {
 	case nil:
 		fmt.Println("Key:", key, "Value : NULL")
 	case float64:
-		if dbType == "ADCURRENCY" {
+		switch dbType {
+		case "ADCURRENCY":
 			fmt.Println("Key:", key, "Value currency:", v)
-		} else {
+		case "ADDATE":
+			// Selected as CDbl(...), see selectExpr.
+			fmt.Println("Key:", key, "Value Date:", oleDate(v).Format("2006-01-02 15:04:05"))
+		case "ADSINGLE":
+			// The driver widens Single to float64; format with float32
+			// precision so 0.1 prints as 0.1, not 0.10000000149011612.
+			fmt.Println("Key:", key, "Value f32:", strconv.FormatFloat(v, 'g', -1, 32))
+		default:
 			fmt.Println("Key:", key, "Value f64:", v)
 		}
 	case []byte:
 		// hex.Dump output already ends with a newline.
 		fmt.Print("Key: ", key, " Value uint8string: '"+toUtf8(v)+"' "+hex.Dump(v))
 	case int64:
-		fmt.Println("Key:", key, "Value int64:", v)
+		if dbType == "ADBOOLEAN" {
+			// Selected as CInt(...), see selectExpr.
+			fmt.Println("Key:", key, "Value BOOL:", v != 0)
+		} else {
+			fmt.Println("Key:", key, "Value int64:", v)
+		}
 	case int32:
 		fmt.Println("Key:", key, "Value int32:", v)
 	case int8:
@@ -134,42 +149,76 @@ func printValue(key string, dbType string, val interface{}) {
 	}
 }
 
+// oleDate converts an OLE Automation date (days since 1899-12-30, the
+// fraction being the time of day regardless of sign) to a time.Time in UTC.
+// Jet dates carry no time zone, so UTC avoids shifting wall-clock times
+// that fall in a local DST gap.
+func oleDate(v float64) time.Time {
+	days, frac := math.Modf(v)
+	secs := math.Round(math.Abs(frac) * 86400)
+	return time.Date(1899, 12, 30+int(days), 0, 0, int(secs), 0, time.UTC)
+}
+
+// selectExpr returns the SELECT expression for a column. go-adodb v0.0.1
+// decodes some types wrongly, so those are converted in SQL first:
+//   - Yes/No: the driver reads the 16-bit VT_BOOL as 64 bits, so stray
+//     bytes turn false into true. CInt yields a correctly decoded Integer.
+//   - Date/Time: the driver builds the time in the local zone, shifting
+//     times in a DST gap. CDbl yields the raw OLE date for oleDate.
+func selectExpr(name, dbType string) string {
+	q := quoteIdent(name)
+	conv := ""
+	switch dbType {
+	case "ADBOOLEAN":
+		conv = "CInt"
+	case "ADDATE":
+		conv = "CDbl"
+	default:
+		return q
+	}
+	// Jet's conversion functions turn NULL into 0, so keep NULL explicitly.
+	return "IIF(" + q + " IS NULL, NULL, " + conv + "(" + q + ")) AS " + q
+}
+
+// tableSchema returns the column types of the expected columns, in
+// col_names order, and reports any that are missing. Without this check,
+// Jet treats an unknown column name as a query parameter and the query
+// fails with an unhelpful "expected 1 arguments, got 0".
+func tableSchema(db *sql.DB, tablename string, col_names []string) ([]*sql.ColumnType, error) {
+	res, err := db.Query("SELECT * FROM " + quoteIdent(tablename) + " WHERE 1=0")
+	if err != nil {
+		return nil, fmt.Errorf("query %s: %w", tablename, err)
+	}
+	defer res.Close()
+	actual, err := res.ColumnTypes()
+	if err != nil {
+		return nil, fmt.Errorf("column types %s: %w", tablename, err)
+	}
+	types := make([]*sql.ColumnType, len(col_names))
+	var missing []string
+	for i, want := range col_names {
+		for _, have := range actual {
+			if strings.EqualFold(want, have.Name()) {
+				types[i] = have
+				break
+			}
+		}
+		if types[i] == nil {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("table %s: missing column(s): %s", tablename, strings.Join(missing, ", "))
+	}
+	return types, nil
+}
+
 func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 	fmt.Println("Dump Table:", tablename)
 
-	nummerTabeller := map[string]bool{
-		"Personer":      true,
-		"BetalKonton":   true,
-		"Betalningar":   true,
-		"Överföringar":  true,
-		"Konton":        true,
-		"LÅN":           true,
-		"Platser":       true,
-		"Budget":        true,
-		"Transaktioner": true}
-
-	quoted := make([]string, len(col_names))
-	for i, name := range col_names {
-		quoted[i] = quoteIdent(name)
-	}
-	sqlStmt := "SELECT " + strings.Join(quoted, ",") + " FROM " + quoteIdent(tablename)
-	if nummerTabeller[tablename] {
-		sqlStmt += " ORDER BY " + quoteIdent("Löpnr")
-	}
-	fmt.Println("EXEC: ", sqlStmt)
-
-	res, err := db.Query(sqlStmt)
+	columns, err := tableSchema(db, tablename, col_names)
 	if err != nil {
-		return fmt.Errorf("query %s: %w", tablename, err)
-	}
-	defer res.Close()
-
-	columns, err := res.ColumnTypes()
-	if err != nil {
-		return fmt.Errorf("column types %s: %w", tablename, err)
-	}
-	if len(columns) != len(col_names) {
-		return fmt.Errorf("table %s: expected %d columns, driver returned %d", tablename, len(col_names), len(columns))
+		return err
 	}
 	dbTypes := make([]string, len(columns))
 	for i, value := range columns {
@@ -190,8 +239,43 @@ func DumpTable(db *sql.DB, tablename string, col_names []string) error {
 			"ScanType: ", scanType)
 	}
 
-	cols := make([]interface{}, len(columns))
-	colPtrs := make([]interface{}, len(columns))
+	nummerTabeller := map[string]bool{
+		"Personer":      true,
+		"BetalKonton":   true,
+		"Betalningar":   true,
+		"Överföringar":  true,
+		"Konton":        true,
+		"LÅN":           true,
+		"Platser":       true,
+		"Budget":        true,
+		"Transaktioner": true}
+
+	exprs := make([]string, len(col_names))
+	for i, name := range col_names {
+		exprs[i] = selectExpr(name, dbTypes[i])
+	}
+	sqlStmt := "SELECT " + strings.Join(exprs, ",") + " FROM " + quoteIdent(tablename)
+	if nummerTabeller[tablename] {
+		sqlStmt += " ORDER BY " + quoteIdent("Löpnr")
+	}
+	fmt.Println("EXEC: ", sqlStmt)
+
+	res, err := db.Query(sqlStmt)
+	if err != nil {
+		return fmt.Errorf("query %s: %w", tablename, err)
+	}
+	defer res.Close()
+
+	resCols, err := res.Columns()
+	if err != nil {
+		return fmt.Errorf("columns %s: %w", tablename, err)
+	}
+	if len(resCols) != len(col_names) {
+		return fmt.Errorf("table %s: expected %d columns, driver returned %d", tablename, len(col_names), len(resCols))
+	}
+
+	cols := make([]interface{}, len(col_names))
+	colPtrs := make([]interface{}, len(col_names))
 	for i := range cols {
 		colPtrs[i] = &cols[i]
 	}
@@ -222,10 +306,15 @@ func run() int {
 		flag.Usage()
 		return 1
 	}
+	if flag.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "unexpected arguments:", strings.Join(flag.Args(), " "))
+		flag.Usage()
+		return 1
+	}
 
 	filename := *optinPtr
 	if !fileExists(filename) {
-		fmt.Println(filename, " file does not exist (or is a directory)")
+		fmt.Fprintln(os.Stderr, filename+": file does not exist (or is a directory)")
 		flag.Usage()
 		return 1
 	}
